@@ -49,7 +49,15 @@ python main.py
 ### State Machine (DTSState)
 - **passage**: SAT reading passage
 - **correct_answer**: Correct answer with comprehensive rationale
-- **student_profile**: One of 6 cognitive portraits ("careless reading", "weak vocabulary", "overthinking", "ignores context", "stubborn misconception", "distracted by outside knowledge")
+- **student_profile**: One of 6 cognitive portraits
+    - SITUATIONs:  
+    (1) Comprehension Error: A student struggles to comprehend the main idea or specific details of the passage.;
+    (2) Logic Confusion: A student does not understand the logical reasoning explained by the teacher.;
+    (3) Distractor Trap: A student falls for a tempting distractor (wrong answer choice) by misinterpreting a text clue or choosing a supporting detail instead of the main idea.;
+    (4) Knowledge Gap: A student lacks vocabulary knowledge or forgets grammatical rules.;
+    (5) Motivation Drop: A student is easily frustrated by dense text and has weak motivation.;
+    (6) The "Lightbulb" (Excellent): A student has strong reading comprehension and analytical skills, grasps the hint, and provides the correct logical connection. 
+
 - **history**: Running dialogue history [{"role": "teacher"/"student", "content": str}]
 - **teacher_draft**: Teacher's raw Socratic response (for Dean review)
 - **is_terminated**: Dialogue completion flag
