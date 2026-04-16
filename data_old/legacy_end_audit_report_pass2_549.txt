@@ -1,0 +1,17 @@
+RANGE=SAT_train_549..SAT_train_549
+INPUT=synthesized_dialogues.fixed.json
+OUTPUT=synthesized_dialogues.fixed.pass2.sample549.json
+
+[before]
+drag_on_after_correct=5
+variants_checked=5
+
+[after]
+variants_checked=5
+
+[fixed_variants] count=5
+SAT_train_549_0
+SAT_train_549_1
+SAT_train_549_2
+SAT_train_549_3
+SAT_train_549_4
