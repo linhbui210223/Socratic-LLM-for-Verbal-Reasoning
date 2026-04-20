@@ -5,3 +5,9 @@ __pycache__/
 .env.local
 .DS_Store
 *.json
+
+# Training artifacts (too large for GitHub)
+training/checkpoints/
+training/checkpoints_smoke/
+training/data/*.jsonl
+training/eval_results/

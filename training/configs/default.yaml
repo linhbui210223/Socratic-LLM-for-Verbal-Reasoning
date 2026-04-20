@@ -1,0 +1,54 @@
+model:
+  base_model: Qwen/Qwen2.5-7B-Instruct
+  trust_remote_code: false
+
+prepare_data:
+  multi_turn_path: data/training_data/000_synthesized_dialogues.fixed.pass2.1_938.v2.json
+  single_turn_path: data/training_data/SocraTeach_single.json
+  split_fold: training/data
+  train_ratio: 0.8
+  val_ratio: 0.1
+  seed: 42
+
+train:
+  output_dir: training/checkpoints
+  num_train_epochs: 3
+  per_device_train_batch_size: 4
+  per_device_eval_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 2.0e-4
+  weight_decay: 0.0
+  warmup_ratio: 0.03
+  lr_scheduler_type: cosine
+  max_seq_length: 2048
+  bf16: true
+  fp16: false
+  gradient_checkpointing: true
+  logging_steps: 10
+  eval_steps: 100
+  save_steps: 200
+  save_total_limit: 5
+  lora:
+    r: 64
+    alpha: 128
+    dropout: 0.05
+    target_modules:
+      - q_proj
+      - k_proj
+      - v_proj
+      - o_proj
+      - gate_proj
+      - up_proj
+      - down_proj
+
+evaluate:
+  test_file: training/data/test_dialogue.jsonl
+  output_dir: training/eval_results
+  judge_model: gemini-2.5-flash
+  max_samples: null
+  max_judge_samples: 500
+  max_new_tokens: 220
+  temperature: 0.0
+  top_p: 0.95
+  skip_base: false
+  skip_judge: false

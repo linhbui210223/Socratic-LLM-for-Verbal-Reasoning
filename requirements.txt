@@ -1,0 +1,14 @@
+python-dotenv
+langgraph
+langchain-google-genai
+torch
+datasets
+peft
+transformers
+trl
+tqdm
+rouge-score
+nltk
+google-generativeai
+accelerate
+bitsandbytes

@@ -377,7 +377,12 @@ def is_dialogue_qualified(dialogue: List[Dict[str, Any]]) -> bool:
         return False
     if str(last.get("END", "")).lower() != "true":
         return False
-    return bool(str(last.get("system", "")).strip())
+    if not bool(str(last.get("system", "")).strip()):
+        return False
+
+    # Require at least two user turns so random targets can have non-empty prior history.
+    user_count = sum(1 for turn in dialogue if isinstance(turn, dict) and "user" in turn)
+    return user_count >= 2
 
 
 def flatten_dialogues(data: Dict[str, Any]) -> List[Tuple[str, str, Dict[str, Any], List[Dict[str, Any]]]]:
@@ -398,9 +403,10 @@ def user_turn_indices(dialogue: List[Dict[str, Any]]) -> List[int]:
 
 def choose_target_turn(dialogue: List[Dict[str, Any]], rng: random.Random) -> int:
     candidates = user_turn_indices(dialogue)
-    if not candidates:
-        raise ValueError("No user turns available in dialogue.")
-    return rng.choice(candidates)
+    nonempty_history_candidates = [idx for idx in candidates if idx > 0]
+    if not nonempty_history_candidates:
+        raise ValueError("No user turns available with non-empty prior history.")
+    return rng.choice(nonempty_history_candidates)
 
 
 def choose_correct_turn(dialogue: List[Dict[str, Any]], rng: random.Random) -> int:
@@ -408,7 +414,7 @@ def choose_correct_turn(dialogue: List[Dict[str, Any]], rng: random.Random) -> i
     for i, turn in enumerate(dialogue):
         if not isinstance(turn, dict) or "user" not in turn:
             continue
-        if str(turn.get("user_type", "")).strip() == "(6)":
+        if i > 0 and str(turn.get("user_type", "")).strip() == "(6)":
             candidates.append(i)
 
     if candidates:
