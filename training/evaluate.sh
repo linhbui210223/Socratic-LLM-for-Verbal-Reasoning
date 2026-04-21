@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PYTHONPATH="${PYTHONPATH:-}:$(pwd)"
+
 python training/evaluate.py \
   --model_name_or_path Qwen/Qwen2.5-7B-Instruct \
   --adapter_path training/checkpoints \

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PYTHONPATH="${PYTHONPATH:-}:$(pwd)"
+
 python training/train.py \
   --model_name_or_path Qwen/Qwen2.5-7B-Instruct \
   --train_file training/data/train_dialogue.jsonl \

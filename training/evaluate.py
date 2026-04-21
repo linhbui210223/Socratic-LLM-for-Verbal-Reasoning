@@ -18,6 +18,7 @@ import math
 import os
 import random
 import re
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -29,6 +30,8 @@ from typing import Any
 import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
+
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 from src.agents import get_llm_for_node, invoke_with_retry
 from training.eval_prompts import (
@@ -68,9 +71,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top_p", type=float, default=0.95)
 
     parser.add_argument("--judge_model", type=str, default="gemini-2.5-flash")
+    parser.add_argument("--judge_sleep", type=float, default=0.0,
+                        help="Seconds to sleep before each judge call to throttle request rate. Use ~0.5 on free-tier Gemini (15 RPM).")
     parser.add_argument("--ser_runs", type=int, default=3, help="Majority vote runs for SER")
     parser.add_argument("--skip_judge", action="store_true")
     parser.add_argument("--skip_base", action="store_true")
+    parser.add_argument("--skip_finetuned_judge", action="store_true",
+                        help="Skip per-axis finetuned judging (IARA/CARA/SRR/SER); preload those from existing report.json. Base judging still runs. Does not affect Overall Quality pairwise.")
     parser.add_argument("--skip_generation", action="store_true", help="Load predictions from existing generations.jsonl instead of regenerating")
 
     parser.add_argument("--seed", type=int, default=42)
@@ -425,9 +432,14 @@ def rule_srr(teacher_response: str) -> bool:
 # LLM judge calls
 # ---------------------------------------------------------------------------
 
+# Throttle (seconds) inserted before each judge call. Set from --judge_sleep in main().
+_JUDGE_SLEEP: float = 0.0
+
 
 def judge_binary(llm, prompt_template: str, student_message: str, teacher_response: str) -> bool | None:
     """Run a binary YES/NO judge prompt."""
+    if _JUDGE_SLEEP > 0:
+        time.sleep(_JUDGE_SLEEP)
     prompt = prompt_template.format(
         student_message=student_message,
         teacher_response=teacher_response,
@@ -441,6 +453,8 @@ def judge_ser(
     llm, sample: dict[str, Any], teacher_response: str, reference_response: str
 ) -> tuple[str | None, bool | None]:
     """Run SER judge with chain-of-thought."""
+    if _JUDGE_SLEEP > 0:
+        time.sleep(_JUDGE_SLEEP)
     context = extract_context_from_sample(sample)
     history_str = format_history_for_judge(sample.get("history") or [])
     student_message = _stringify(sample.get("prompt")).strip()
@@ -461,6 +475,8 @@ def judge_pairwise(
     llm, sample: dict[str, Any], response_a: str, response_b: str
 ) -> tuple[str | None, str | None]:
     """Run pairwise comparison judge."""
+    if _JUDGE_SLEEP > 0:
+        time.sleep(_JUDGE_SLEEP)
     context = extract_context_from_sample(sample)
     history_str = format_history_for_judge(sample.get("history") or [])
     student_message = _stringify(sample.get("prompt")).strip()
@@ -611,6 +627,20 @@ def main() -> None:
     }
     report_path = os.path.join(args.output_dir, "report.json")
 
+    # When skipping finetuned judging, preload prior finetuned per-axis scores so
+    # the base-loop writes (report["<metric>"]["base"] = {...}) have a parent dict.
+    if args.skip_finetuned_judge and not args.skip_judge:
+        if not os.path.exists(report_path):
+            raise FileNotFoundError(
+                f"--skip_finetuned_judge requires an existing {report_path} to preload finetuned scores."
+            )
+        with open(report_path, "r", encoding="utf-8") as f:
+            prior = json.load(f)
+        for key in ("iara", "cara", "srr", "ser", "overall_quality"):
+            if key in prior:
+                report[key] = prior[key]
+        print(f"  Preloaded finetuned scores from prior report: {[k for k in ('iara','cara','srr','ser') if k in report]}")
+
     def _save_report() -> None:
         with open(report_path, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
@@ -620,168 +650,345 @@ def main() -> None:
         print("\nSkipping judge evaluation.")
     else:
         print("\nRunning SocraticLM evaluation metrics...")
-        previous_model = os.getenv("DTS_MODEL_DEAN")
-        os.environ["DTS_MODEL_DEAN"] = args.judge_model
-        llm = get_llm_for_node("dean")
+        global _JUDGE_SLEEP
+        _JUDGE_SLEEP = max(0.0, float(args.judge_sleep))
+        if _JUDGE_SLEEP > 0:
+            print(f"  Throttling judge calls: sleep={_JUDGE_SLEEP:.2f}s before each")
+        # Judge LLM: constructed inline at temperature=0.0 for deterministic scoring.
+        # Do NOT reuse get_llm_for_node("dean") — that factory targets dialogue synthesis
+        # (temperature=0.7 for creative variation) and would inject noise into judge verdicts.
+        llm = ChatGoogleGenerativeAI(
+            model=args.judge_model,
+            google_api_key=os.getenv("GOOGLE_API_KEY"),
+            temperature=0.0,
+        )
 
         eval_details: list[dict[str, Any]] = []
 
         # --- IARA ---
         iara_samples = typed_samples.get("incorrect", [])
         if iara_samples:
-            print(f"\n  IARA: evaluating {len(iara_samples)} samples...")
-            iara_rule_scores: list[float] = []
-            iara_llm_scores: list[float] = []
-            agreements = 0
+            if not args.skip_finetuned_judge:
+                print(f"\n  IARA: evaluating {len(iara_samples)} samples...")
+                iara_rule_scores: list[float] = []
+                iara_llm_scores: list[float] = []
+                agreements = 0
 
-            for i, sample in enumerate(iara_samples):
-                sid = _stringify(sample.get("id"))
-                response = finetuned_predictions.get(sid, "")
-                student_msg = _stringify(sample.get("prompt"))
+                for i, sample in enumerate(iara_samples):
+                    sid = _stringify(sample.get("id"))
+                    response = finetuned_predictions.get(sid, "")
+                    student_msg = _stringify(sample.get("prompt"))
 
-                rule_result = rule_iara(response)
-                llm_result = judge_binary(llm, IARA_JUDGE_PROMPT, student_msg, response)
+                    rule_result = rule_iara(response)
+                    llm_result = judge_binary(llm, IARA_JUDGE_PROMPT, student_msg, response)
 
-                iara_rule_scores.append(1.0 if rule_result else 0.0)
-                iara_llm_scores.append(1.0 if llm_result else 0.0)
-                if rule_result == llm_result:
-                    agreements += 1
+                    iara_rule_scores.append(1.0 if rule_result else 0.0)
+                    iara_llm_scores.append(1.0 if llm_result else 0.0)
+                    if rule_result == llm_result:
+                        agreements += 1
 
-                eval_details.append({
-                    "id": sid, "metric": "iara", "rule": rule_result,
-                    "llm": llm_result, "response": response[:200],
-                })
+                    eval_details.append({
+                        "id": sid, "metric": "iara", "predictions": "finetuned",
+                        "rule": rule_result, "llm": llm_result,
+                        "response": response[:200],
+                    })
 
-                if (i + 1) % 20 == 0:
-                    print(f"    IARA: {i + 1}/{len(iara_samples)}")
+                    if (i + 1) % 20 == 0:
+                        print(f"    IARA: {i + 1}/{len(iara_samples)}")
 
-            report["iara"] = {
-                "rule_based": sum(iara_rule_scores) / len(iara_rule_scores),
-                "llm_judge": sum(iara_llm_scores) / len(iara_llm_scores),
-                "agreement": agreements / len(iara_samples),
-                "n": len(iara_samples),
-                "ci_95_rule": list(bootstrap_ci(iara_rule_scores)),
-                "ci_95_llm": list(bootstrap_ci(iara_llm_scores)),
-            }
-            print(f"    IARA: rule={report['iara']['rule_based']:.3f}, llm={report['iara']['llm_judge']:.3f}, agreement={report['iara']['agreement']:.3f}")
+                report["iara"] = {
+                    "rule_based": sum(iara_rule_scores) / len(iara_rule_scores),
+                    "llm_judge": sum(iara_llm_scores) / len(iara_llm_scores),
+                    "agreement": agreements / len(iara_samples),
+                    "n": len(iara_samples),
+                    "ci_95_rule": list(bootstrap_ci(iara_rule_scores)),
+                    "ci_95_llm": list(bootstrap_ci(iara_llm_scores)),
+                }
+                print(f"    IARA: rule={report['iara']['rule_based']:.3f}, llm={report['iara']['llm_judge']:.3f}, agreement={report['iara']['agreement']:.3f}")
+            else:
+                print(f"\n  IARA: skipping finetuned (preloaded from prior report).")
+
+            # Base-model IARA
+            if base_predictions:
+                print(f"  IARA (base): evaluating {len(iara_samples)} samples...")
+                iara_rule_scores_base: list[float] = []
+                iara_llm_scores_base: list[float] = []
+                agreements_base = 0
+
+                for i, sample in enumerate(iara_samples):
+                    sid = _stringify(sample.get("id"))
+                    response = base_predictions.get(sid, "")
+                    student_msg = _stringify(sample.get("prompt"))
+
+                    rule_result = rule_iara(response)
+                    llm_result = judge_binary(llm, IARA_JUDGE_PROMPT, student_msg, response)
+
+                    iara_rule_scores_base.append(1.0 if rule_result else 0.0)
+                    iara_llm_scores_base.append(1.0 if llm_result else 0.0)
+                    if rule_result == llm_result:
+                        agreements_base += 1
+
+                    eval_details.append({
+                        "id": sid, "metric": "iara", "predictions": "base",
+                        "rule": rule_result, "llm": llm_result,
+                        "response": response[:200],
+                    })
+
+                    if (i + 1) % 20 == 0:
+                        print(f"    IARA (base): {i + 1}/{len(iara_samples)}")
+
+                report["iara"]["base"] = {
+                    "rule_based": sum(iara_rule_scores_base) / len(iara_rule_scores_base),
+                    "llm_judge": sum(iara_llm_scores_base) / len(iara_llm_scores_base),
+                    "agreement": agreements_base / len(iara_samples),
+                    "ci_95_rule": list(bootstrap_ci(iara_rule_scores_base)),
+                    "ci_95_llm": list(bootstrap_ci(iara_llm_scores_base)),
+                }
+                print(f"    IARA (base): rule={report['iara']['base']['rule_based']:.3f}, llm={report['iara']['base']['llm_judge']:.3f}, agreement={report['iara']['base']['agreement']:.3f}")
+
             _save_report()
 
         # --- CARA ---
         cara_samples = typed_samples.get("correct", [])
         if cara_samples:
-            print(f"\n  CARA: evaluating {len(cara_samples)} samples...")
-            cara_rule_scores: list[float] = []
-            cara_llm_scores: list[float] = []
-            agreements = 0
+            if not args.skip_finetuned_judge:
+                print(f"\n  CARA: evaluating {len(cara_samples)} samples...")
+                cara_rule_scores: list[float] = []
+                cara_llm_scores: list[float] = []
+                agreements = 0
 
-            for i, sample in enumerate(cara_samples):
-                sid = _stringify(sample.get("id"))
-                response = finetuned_predictions.get(sid, "")
-                student_msg = _stringify(sample.get("prompt"))
+                for i, sample in enumerate(cara_samples):
+                    sid = _stringify(sample.get("id"))
+                    response = finetuned_predictions.get(sid, "")
+                    student_msg = _stringify(sample.get("prompt"))
 
-                rule_result = rule_cara(response)
-                llm_result = judge_binary(llm, CARA_JUDGE_PROMPT, student_msg, response)
+                    rule_result = rule_cara(response)
+                    llm_result = judge_binary(llm, CARA_JUDGE_PROMPT, student_msg, response)
 
-                cara_rule_scores.append(1.0 if rule_result else 0.0)
-                cara_llm_scores.append(1.0 if llm_result else 0.0)
-                if rule_result == llm_result:
-                    agreements += 1
+                    cara_rule_scores.append(1.0 if rule_result else 0.0)
+                    cara_llm_scores.append(1.0 if llm_result else 0.0)
+                    if rule_result == llm_result:
+                        agreements += 1
 
-                eval_details.append({
-                    "id": sid, "metric": "cara", "rule": rule_result,
-                    "llm": llm_result, "response": response[:200],
-                })
+                    eval_details.append({
+                        "id": sid, "metric": "cara", "predictions": "finetuned",
+                        "rule": rule_result, "llm": llm_result,
+                        "response": response[:200],
+                    })
 
-            report["cara"] = {
-                "rule_based": sum(cara_rule_scores) / len(cara_rule_scores),
-                "llm_judge": sum(cara_llm_scores) / len(cara_llm_scores),
-                "agreement": agreements / len(cara_samples),
-                "n": len(cara_samples),
-                "ci_95_rule": list(bootstrap_ci(cara_rule_scores)),
-                "ci_95_llm": list(bootstrap_ci(cara_llm_scores)),
-            }
-            print(f"    CARA: rule={report['cara']['rule_based']:.3f}, llm={report['cara']['llm_judge']:.3f}, agreement={report['cara']['agreement']:.3f}")
+                report["cara"] = {
+                    "rule_based": sum(cara_rule_scores) / len(cara_rule_scores),
+                    "llm_judge": sum(cara_llm_scores) / len(cara_llm_scores),
+                    "agreement": agreements / len(cara_samples),
+                    "n": len(cara_samples),
+                    "ci_95_rule": list(bootstrap_ci(cara_rule_scores)),
+                    "ci_95_llm": list(bootstrap_ci(cara_llm_scores)),
+                }
+                print(f"    CARA: rule={report['cara']['rule_based']:.3f}, llm={report['cara']['llm_judge']:.3f}, agreement={report['cara']['agreement']:.3f}")
+            else:
+                print(f"\n  CARA: skipping finetuned (preloaded from prior report).")
+
+            # Base-model CARA
+            if base_predictions:
+                print(f"  CARA (base): evaluating {len(cara_samples)} samples...")
+                cara_rule_scores_base: list[float] = []
+                cara_llm_scores_base: list[float] = []
+                agreements_base = 0
+
+                for i, sample in enumerate(cara_samples):
+                    sid = _stringify(sample.get("id"))
+                    response = base_predictions.get(sid, "")
+                    student_msg = _stringify(sample.get("prompt"))
+
+                    rule_result = rule_cara(response)
+                    llm_result = judge_binary(llm, CARA_JUDGE_PROMPT, student_msg, response)
+
+                    cara_rule_scores_base.append(1.0 if rule_result else 0.0)
+                    cara_llm_scores_base.append(1.0 if llm_result else 0.0)
+                    if rule_result == llm_result:
+                        agreements_base += 1
+
+                    eval_details.append({
+                        "id": sid, "metric": "cara", "predictions": "base",
+                        "rule": rule_result, "llm": llm_result,
+                        "response": response[:200],
+                    })
+
+                report["cara"]["base"] = {
+                    "rule_based": sum(cara_rule_scores_base) / len(cara_rule_scores_base),
+                    "llm_judge": sum(cara_llm_scores_base) / len(cara_llm_scores_base),
+                    "agreement": agreements_base / len(cara_samples),
+                    "ci_95_rule": list(bootstrap_ci(cara_rule_scores_base)),
+                    "ci_95_llm": list(bootstrap_ci(cara_llm_scores_base)),
+                }
+                print(f"    CARA (base): rule={report['cara']['base']['rule_based']:.3f}, llm={report['cara']['base']['llm_judge']:.3f}, agreement={report['cara']['base']['agreement']:.3f}")
+
             _save_report()
 
         # --- SRR ---
         srr_samples = typed_samples.get("irrelevant", [])
         if srr_samples:
-            print(f"\n  SRR: evaluating {len(srr_samples)} samples...")
-            srr_rule_scores: list[float] = []
-            srr_llm_scores: list[float] = []
-            agreements = 0
+            if not args.skip_finetuned_judge:
+                print(f"\n  SRR: evaluating {len(srr_samples)} samples...")
+                srr_rule_scores: list[float] = []
+                srr_llm_scores: list[float] = []
+                agreements = 0
 
-            for i, sample in enumerate(srr_samples):
-                sid = _stringify(sample.get("id"))
-                response = finetuned_predictions.get(sid, "")
-                student_msg = _stringify(sample.get("prompt"))
+                for i, sample in enumerate(srr_samples):
+                    sid = _stringify(sample.get("id"))
+                    response = finetuned_predictions.get(sid, "")
+                    student_msg = _stringify(sample.get("prompt"))
 
-                rule_result = rule_srr(response)
-                llm_result = judge_binary(llm, SRR_JUDGE_PROMPT, student_msg, response)
+                    rule_result = rule_srr(response)
+                    llm_result = judge_binary(llm, SRR_JUDGE_PROMPT, student_msg, response)
 
-                srr_rule_scores.append(1.0 if rule_result else 0.0)
-                srr_llm_scores.append(1.0 if llm_result else 0.0)
-                if rule_result == llm_result:
-                    agreements += 1
+                    srr_rule_scores.append(1.0 if rule_result else 0.0)
+                    srr_llm_scores.append(1.0 if llm_result else 0.0)
+                    if rule_result == llm_result:
+                        agreements += 1
 
-                eval_details.append({
-                    "id": sid, "metric": "srr", "rule": rule_result,
-                    "llm": llm_result, "response": response[:200],
-                })
+                    eval_details.append({
+                        "id": sid, "metric": "srr", "predictions": "finetuned",
+                        "rule": rule_result, "llm": llm_result,
+                        "response": response[:200],
+                    })
 
-            report["srr"] = {
-                "rule_based": sum(srr_rule_scores) / len(srr_rule_scores),
-                "llm_judge": sum(srr_llm_scores) / len(srr_llm_scores),
-                "agreement": agreements / len(srr_samples),
-                "n": len(srr_samples),
-                "ci_95_rule": list(bootstrap_ci(srr_rule_scores)),
-                "ci_95_llm": list(bootstrap_ci(srr_llm_scores)),
-            }
-            print(f"    SRR: rule={report['srr']['rule_based']:.3f}, llm={report['srr']['llm_judge']:.3f}, agreement={report['srr']['agreement']:.3f}")
+                report["srr"] = {
+                    "rule_based": sum(srr_rule_scores) / len(srr_rule_scores),
+                    "llm_judge": sum(srr_llm_scores) / len(srr_llm_scores),
+                    "agreement": agreements / len(srr_samples),
+                    "n": len(srr_samples),
+                    "ci_95_rule": list(bootstrap_ci(srr_rule_scores)),
+                    "ci_95_llm": list(bootstrap_ci(srr_llm_scores)),
+                }
+                print(f"    SRR: rule={report['srr']['rule_based']:.3f}, llm={report['srr']['llm_judge']:.3f}, agreement={report['srr']['agreement']:.3f}")
+            else:
+                print(f"\n  SRR: skipping finetuned (preloaded from prior report).")
+
+            # Base-model SRR
+            if base_predictions:
+                print(f"  SRR (base): evaluating {len(srr_samples)} samples...")
+                srr_rule_scores_base: list[float] = []
+                srr_llm_scores_base: list[float] = []
+                agreements_base = 0
+
+                for i, sample in enumerate(srr_samples):
+                    sid = _stringify(sample.get("id"))
+                    response = base_predictions.get(sid, "")
+                    student_msg = _stringify(sample.get("prompt"))
+
+                    rule_result = rule_srr(response)
+                    llm_result = judge_binary(llm, SRR_JUDGE_PROMPT, student_msg, response)
+
+                    srr_rule_scores_base.append(1.0 if rule_result else 0.0)
+                    srr_llm_scores_base.append(1.0 if llm_result else 0.0)
+                    if rule_result == llm_result:
+                        agreements_base += 1
+
+                    eval_details.append({
+                        "id": sid, "metric": "srr", "predictions": "base",
+                        "rule": rule_result, "llm": llm_result,
+                        "response": response[:200],
+                    })
+
+                report["srr"]["base"] = {
+                    "rule_based": sum(srr_rule_scores_base) / len(srr_rule_scores_base),
+                    "llm_judge": sum(srr_llm_scores_base) / len(srr_llm_scores_base),
+                    "agreement": agreements_base / len(srr_samples),
+                    "ci_95_rule": list(bootstrap_ci(srr_rule_scores_base)),
+                    "ci_95_llm": list(bootstrap_ci(srr_llm_scores_base)),
+                }
+                print(f"    SRR (base): rule={report['srr']['base']['rule_based']:.3f}, llm={report['srr']['base']['llm_judge']:.3f}, agreement={report['srr']['base']['agreement']:.3f}")
+
             _save_report()
 
         # --- SER (majority vote) ---
         ser_samples = typed_samples.get("question", [])
         if ser_samples:
-            print(f"\n  SER: evaluating {len(ser_samples)} samples ({args.ser_runs} runs each)...")
-            ser_scores: list[float] = []
-            unanimous_count = 0
+            if not args.skip_finetuned_judge:
+                print(f"\n  SER: evaluating {len(ser_samples)} samples ({args.ser_runs} runs each)...")
+                ser_scores: list[float] = []
+                unanimous_count = 0
 
-            for i, sample in enumerate(ser_samples):
-                sid = _stringify(sample.get("id"))
-                response = finetuned_predictions.get(sid, "")
-                reference = _stringify(sample.get("response"))
+                for i, sample in enumerate(ser_samples):
+                    sid = _stringify(sample.get("id"))
+                    response = finetuned_predictions.get(sid, "")
+                    reference = _stringify(sample.get("response"))
 
-                verdicts: list[bool] = []
-                for _ in range(args.ser_runs):
-                    _, verdict = judge_ser(llm, sample, response, reference)
-                    if verdict is not None:
-                        verdicts.append(verdict)
+                    verdicts: list[bool] = []
+                    for _ in range(args.ser_runs):
+                        _, verdict = judge_ser(llm, sample, response, reference)
+                        if verdict is not None:
+                            verdicts.append(verdict)
 
-                if not verdicts:
-                    ser_scores.append(0.0)
-                else:
-                    majority = sum(verdicts) > len(verdicts) / 2
-                    ser_scores.append(1.0 if majority else 0.0)
-                    if all(v == verdicts[0] for v in verdicts):
-                        unanimous_count += 1
+                    if not verdicts:
+                        ser_scores.append(0.0)
+                    else:
+                        majority = sum(verdicts) > len(verdicts) / 2
+                        ser_scores.append(1.0 if majority else 0.0)
+                        if all(v == verdicts[0] for v in verdicts):
+                            unanimous_count += 1
 
-                eval_details.append({
-                    "id": sid, "metric": "ser",
-                    "verdicts": verdicts, "majority": majority if verdicts else None,
-                    "response": response[:200],
-                })
+                    eval_details.append({
+                        "id": sid, "metric": "ser", "predictions": "finetuned",
+                        "verdicts": verdicts, "majority": majority if verdicts else None,
+                        "response": response[:200],
+                    })
 
-                if (i + 1) % 20 == 0:
-                    print(f"    SER: {i + 1}/{len(ser_samples)}")
+                    if (i + 1) % 20 == 0:
+                        print(f"    SER: {i + 1}/{len(ser_samples)}")
 
-            report["ser"] = {
-                "llm_judge": sum(ser_scores) / len(ser_scores),
-                "unanimous_rate": unanimous_count / len(ser_samples),
-                "n": len(ser_samples),
-                "ci_95": list(bootstrap_ci(ser_scores)),
-            }
-            print(f"    SER: score={report['ser']['llm_judge']:.3f}, unanimous={report['ser']['unanimous_rate']:.3f}")
+                report["ser"] = {
+                    "llm_judge": sum(ser_scores) / len(ser_scores),
+                    "unanimous_rate": unanimous_count / len(ser_samples),
+                    "n": len(ser_samples),
+                    "ci_95": list(bootstrap_ci(ser_scores)),
+                }
+                print(f"    SER: score={report['ser']['llm_judge']:.3f}, unanimous={report['ser']['unanimous_rate']:.3f}")
+            else:
+                print(f"\n  SER: skipping finetuned (preloaded from prior report).")
+
+            # Base-model SER
+            if base_predictions:
+                print(f"  SER (base): evaluating {len(ser_samples)} samples ({args.ser_runs} runs each)...")
+                ser_scores_base: list[float] = []
+                unanimous_count_base = 0
+
+                for i, sample in enumerate(ser_samples):
+                    sid = _stringify(sample.get("id"))
+                    response = base_predictions.get(sid, "")
+                    reference = _stringify(sample.get("response"))
+
+                    verdicts: list[bool] = []
+                    for _ in range(args.ser_runs):
+                        _, verdict = judge_ser(llm, sample, response, reference)
+                        if verdict is not None:
+                            verdicts.append(verdict)
+
+                    if not verdicts:
+                        ser_scores_base.append(0.0)
+                    else:
+                        majority = sum(verdicts) > len(verdicts) / 2
+                        ser_scores_base.append(1.0 if majority else 0.0)
+                        if all(v == verdicts[0] for v in verdicts):
+                            unanimous_count_base += 1
+
+                    eval_details.append({
+                        "id": sid, "metric": "ser", "predictions": "base",
+                        "verdicts": verdicts, "majority": majority if verdicts else None,
+                        "response": response[:200],
+                    })
+
+                    if (i + 1) % 20 == 0:
+                        print(f"    SER (base): {i + 1}/{len(ser_samples)}")
+
+                report["ser"]["base"] = {
+                    "llm_judge": sum(ser_scores_base) / len(ser_scores_base),
+                    "unanimous_rate": unanimous_count_base / len(ser_samples),
+                    "ci_95": list(bootstrap_ci(ser_scores_base)),
+                }
+                print(f"    SER (base): score={report['ser']['base']['llm_judge']:.3f}, unanimous={report['ser']['base']['unanimous_rate']:.3f}")
+
             _save_report()
 
         # --- Overall Quality (pairwise) ---
@@ -858,12 +1065,6 @@ def main() -> None:
                 "ci_95": list(bootstrap_ci(outcome_scores)) if outcome_scores else [0.0, 0.0],
             }
             print(f"    Overall: win={report['overall_quality']['win_rate']:.3f}, tie={report['overall_quality']['tie_rate']:.3f}, loss={report['overall_quality']['loss_rate']:.3f}, uncertain={report['overall_quality']['uncertain_rate']:.3f}")
-
-        # Restore env
-        if previous_model is None:
-            os.environ.pop("DTS_MODEL_DEAN", None)
-        else:
-            os.environ["DTS_MODEL_DEAN"] = previous_model
 
         # Save evaluation details
         details_path = os.path.join(args.output_dir, "eval_details.jsonl")
