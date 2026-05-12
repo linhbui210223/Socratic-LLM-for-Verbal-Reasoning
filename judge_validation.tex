@@ -1,0 +1,298 @@
+
+\section{Judge Validation}
+
+\label{sec:judge-validation-results}
+
+
+
+Because several metrics rely on LLM-as-a-judge scoring, this thesis validates
+
+the primary judge, \texttt{Gemini 2.5 Flash}, before drawing conclusions from the
+
+results. The validation protocol uses three tracks: rule--judge agreement for
+
+rule-comparable metrics, human--judge agreement on two 50-sample audits, and
+
+cross-model agreement on a 10\% frontier-judge subsample. Agreement is reported
+
+using Cohen's $\kappa$ under the Landis--Koch interpretation scale
+
+\cite{landis1977measurement}.
+
+
+
+Table~\ref{tab:judge-validation-compact} summarizes the main validation
+
+results. The stratified human audit oversamples boundary cases where rule and
+
+judge labels disagree, whereas the random human audit better reflects the full
+
+evaluation distribution. The cross-model runs compare Flash with Gemini 2.5 Pro
+
+and GPT-4.1 on the same 97-sample subsample.
+
+
+
+\begin{table}[H]
+
+\centering
+
+\small
+
+\renewcommand{\arraystretch}{1.35}
+
+\caption{Summary of judge-validation results}
+
+\label{tab:judge-validation-compact}
+
+\begin{tabularx}{\textwidth}{
+
+    >{\raggedright\arraybackslash}p{0.48\textwidth}
+
+    >{\centering\arraybackslash}p{0.12\textwidth}
+
+    >{\centering\arraybackslash}p{0.16\textwidth}
+
+    >{\centering\arraybackslash}X
+
+}
+
+\toprule
+
+\textbf{Comparator against Gemini 2.5 Flash} & \textbf{$n$} & \textbf{Pooled $\kappa$} & \textbf{Interpretation} \\
+
+\midrule
+
+
+
+Human audit, stratified boundary-case sample
+
+& 50
+
+& 0.277
+
+& Fair \\
+
+
+
+Human audit, random full-distribution sample
+
+& 50
+
+& 0.600
+
+& Moderate \\
+
+
+
+Gemini 2.5 Pro, random intra-family subsample
+
+& 97
+
+& 0.886
+
+& Almost perfect \\
+
+
+
+GPT-4.1, random cross-vendor subsample
+
+& 97
+
+& 0.794
+
+& Substantial \\
+
+
+
+\bottomrule
+
+\end{tabularx}
+
+\end{table}
+
+
+
+The validation results support the use of Flash as a scalable judge, but they
+
+also show that reliability is metric-dependent. The low stratified $\kappa$ is
+
+partly expected because the sample intentionally concentrates difficult boundary
+
+cases. The random human audit gives a more representative estimate, increasing
+
+pooled $\kappa$ from 0.277 to 0.600. Cross-model validation further shows broad
+
+pooled agreement between Flash and stronger frontier judges. However, the
+
+per-metric pattern is more informative than the pooled scores.
+
+
+
+\subsection{Cross-Vendor Pairwise Divergence}
+
+\label{subsec:cross-vendor-divergence}
+
+
+
+Table~\ref{tab:cross-vendor-divergence} shows that agreement varies sharply by
+
+metric.
+
+
+
+\begin{table}[H]
+
+\centering
+
+\small
+
+\renewcommand{\arraystretch}{1.35}
+
+\caption{Convergence matrix: Flash $\leftrightarrow$ Pro vs. Flash $\leftrightarrow$ GPT-4.1}
+
+\label{tab:cross-vendor-divergence}
+
+\begin{tabularx}{\textwidth}{
+
+    >{\raggedright\arraybackslash}p{0.25\textwidth}
+
+    >{\centering\arraybackslash}p{0.25\textwidth}
+
+    >{\centering\arraybackslash}p{0.25\textwidth}
+
+    >{\centering\arraybackslash}X
+
+}
+
+\toprule
+
+\textbf{Metric} & \textbf{Flash $\leftrightarrow$ Pro ($\kappa$)} & \textbf{Flash $\leftrightarrow$ GPT-4.1 ($\kappa$)} & \textbf{Verdict} \\
+
+\midrule
+
+CARA & 1.000 & 1.000 & Validated \\
+
+SRR & 1.000 & 1.000 & Validated \\
+
+IARA & 1.000 & 0.434 & Vendor bias \\
+
+SER & 0.375 & 0.733 & Divergence \\
+
+Overall (Pairwise) & 0.784 & 0.094 & Validation failed \\
+
+\bottomrule
+
+\end{tabularx}
+
+\end{table}
+
+
+
+CARA and SRR show the strongest convergence, with perfect agreement across the
+
+frontier judges. SER also remains usable because Flash has substantial agreement
+
+with GPT-4.1, despite weaker intra-family agreement with Gemini 2.5 Pro. IARA is
+
+more fragile: GPT-4.1 catches errors that the Gemini judges miss. Pairwise
+
+Overall Quality is the least stable metric. Gemini 2.5 Pro substantially
+
+reproduces Flash's verdicts ($\kappa = 0.784$), but GPT-4.1 shows almost no
+
+agreement ($\kappa = 0.094$). The 86.8\% pairwise win rate should therefore be
+
+reported as a Flash/Gemini-family result, not as universally validated evidence
+
+of overall tutoring quality.
+
+
+
+\begin{table}[H]
+
+\centering
+
+\small
+
+\renewcommand{\arraystretch}{1.35}
+
+\caption{Metric-level trustworthiness of judge-based results}
+
+\label{tab:metric-trustworthiness-compact}
+
+\begin{tabularx}{\textwidth}{
+
+    >{\raggedright\arraybackslash}p{0.18\textwidth}
+
+    >{\raggedright\arraybackslash}p{0.22\textwidth}
+
+    >{\raggedright\arraybackslash}X
+
+}
+
+\toprule
+
+\textbf{Metric} & \textbf{Trustworthiness} & \textbf{Thesis interpretation} \\
+
+\midrule
+
+
+
+CARA
+
+& High
+
+& Interpret at face value; supported by human audit and cross-vendor convergence. \\
+
+
+
+SRR
+
+& High
+
+& Interpret as a reliable improvement signal, while noting the small subset size. \\
+
+
+
+SER
+
+& High
+
+& Treat as the strongest judged evidence of pedagogical improvement. \\
+
+
+
+IARA
+
+& Moderate
+
+& Report the fine-tuned-over-base improvement, but note vendor-specific divergence. \\
+
+
+
+Overall Quality
+
+& Moderate
+
+& Report the 86.8\% Flash pairwise win rate, but frame it as a Gemini-family judgment due to cross-vendor divergence. \\
+
+
+
+\bottomrule
+
+\end{tabularx}
+
+\end{table}
+
+
+
+Overall, the validation results support the main comparative claim that the
+
+fine-tuned model outperforms the base model under the implemented evaluation
+
+rubrics. They do not establish real-world pedagogical effectiveness; instead,
+
+they provide judge-validated evidence of improved rubric-aligned Socratic
+
+tutoring behavior on held-out DTS-style samples.

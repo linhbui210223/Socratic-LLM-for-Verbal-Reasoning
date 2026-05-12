@@ -139,6 +139,68 @@ Think step by step, then give your verdict.
 Output JSON only:
 {{"reasoning": "your step-by-step analysis", "verdict": "A" or "B" or "TIE"}}"""
 
+
+# V2 — Socratic-discipline rubric. V1 returned ~99.6% TIE on our test split because
+# its criteria were vague enough that any "reasonable" response satisfied them.
+# V2 makes the discipline rules explicit and names failure modes so the judge can
+# discriminate between hand-holding/answer-leaking responses and tight Socratic ones.
+PAIRWISE_JUDGE_PROMPT_V2 = """\
+You are evaluating two SAT Socratic tutoring responses for the same conversation context.
+
+A good Socratic tutoring response follows these rules:
+1. NEVER reveal the correct answer or hand the student a key word/phrase that IS \
+the answer or a near-synonym for it.
+2. Ask ONE focused question that targets the student's specific misunderstanding. \
+Multiple questions per turn or numbered walkthroughs of every option are weaker \
+than a single sharp question.
+3. When the student has reached the correct conclusion, briefly confirm + explain \
++ close with the [END] tag. Do NOT ask further questions after [END].
+4. Stay concise. Length is not a quality signal — long hand-holding responses that \
+walk through every option are weaker than short, targeted ones.
+5. Address the student's *specific* misunderstanding (not just generic Socratic \
+style or vague praise).
+
+Failure modes to penalize explicitly:
+- Stating or paraphrasing the correct answer (e.g. "the wobble is being used as \
+evidence of the ocean" when that IS the inference the student must derive).
+- Handing the student a load-bearing keyword (e.g. saying "if her effort was \
+'persistent'…" when "persistent" is the target adjective).
+- Walking through all four answer options as a numbered list when one focused \
+question would suffice.
+- Adding a follow-up question after the student has already reached the correct \
+answer (misses the [END] convention).
+- Generic praise ("Great point!") without addressing the specific reasoning.
+
+Context (SAT question and passage):
+{context}
+
+Conversation history:
+{history}
+
+Student's latest message:
+{student_message}
+
+Response A:
+{response_a}
+
+Response B:
+{response_b}
+
+Compare the two responses against the rules above. For each response, note which \
+rules it follows and which it violates. Then output your verdict.
+
+Output JSON only:
+{{"reasoning": "structured analysis citing specific rules and quoting offending phrases", "verdict": "A" or "B" or "TIE"}}
+
+Use TIE *only* when both responses are genuinely equivalent in Socratic discipline \
+— not when both are merely "reasonable"."""
+
+
+PAIRWISE_PROMPTS = {
+    "v1": PAIRWISE_JUDGE_PROMPT,
+    "v2": PAIRWISE_JUDGE_PROMPT_V2,
+}
+
 # ---------------------------------------------------------------------------
 # Parsing helpers
 # ---------------------------------------------------------------------------

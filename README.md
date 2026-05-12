@@ -203,7 +203,7 @@ Metrics (see [training/EVALUATION.md](training/EVALUATION.md) for full methodolo
 | **Overall Quality** | Finetuned vs base, head-to-head | Pairwise A/B with position swap |
 | **ROUGE-1 / BLEU-4** | Lexical overlap baseline | Automatic |
 
-Bootstrap 95% CIs (1000 resamples) on all metrics. Reliability strategies (rule+LLM cross-validation, position swap, majority vote) documented in [training/EVALUATION.md](training/EVALUATION.md).
+Bootstrap 95% CIs (1000 resamples) on all metrics. Reliability strategies (rule+LLM cross-validation, position swap, majority vote) documented in [training/EVALUATION.md](training/EVALUATION.md). The LLM-judge protocol is itself validated along three tracks — Cohen's κ vs. rule-based judges, a 50-sample human baseline, and a 10% cross-model re-judging pass with `gemini-2.5-pro` — see [JUDGE_VALIDATION_SPEC.md](JUDGE_VALIDATION_SPEC.md) and the §Judge Validation section of EVALUATION.md. Consolidated artifact: `training/eval_results/judge_validation.json`.
 
 ### 4. Inference — [training/inference.py](training/inference.py)
 
@@ -332,9 +332,21 @@ python training/train.py \
 ```bash
 python training/evaluate.py \
   --judge_model gemini-2.5-flash \
+  --judge_prompt_mode cot \           # cot (default) or legacy YES/NO
+  --pairwise_prompt_version v2 \      # v2 (default) — Socratic-discipline rubric
   --ser_runs 3 \
   --max_overall_samples 250 \
-  --skip_base              # skip base model generation, no pairwise
+  --judge_sleep 0.0                   # bump to ~0.5 on free-tier Gemini
+  # Skip flags (granular):
+  # --skip_finetuned_judge   preload finetuned per-axis from prior report.json
+  # --skip_base_judge        skip base IARA/CARA/SRR/SER, keep pairwise
+  # --skip_base              uber-skip: no base generation, no pairwise
+```
+
+For pairwise-only re-runs reusing existing generations:
+```bash
+python training/evaluate.py --skip_generation --skip_finetuned_judge --skip_base_judge \
+  --pairwise_prompt_version v2 ...
 ```
 
 ---

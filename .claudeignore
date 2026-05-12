@@ -1,1 +1,4 @@
-*.json
+# Ignore the root-level data_old folder and everything inside it
+/data_old/
+
+# (Optional) Ignore any data_old folder anywhere in the repo
