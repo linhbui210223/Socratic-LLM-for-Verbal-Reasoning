@@ -1,0 +1,4 @@
+# Git LFS configuration for large training data files
+training/data/ablations/**/*.jsonl filter=lfs diff=lfs merge=lfs -text
+training/data/**/*.jsonl filter=lfs diff=lfs merge=lfs -text
+*.jsonl filter=lfs diff=lfs merge=lfs -text
